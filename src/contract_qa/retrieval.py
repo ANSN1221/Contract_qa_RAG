@@ -129,7 +129,9 @@ class Retriever:
 
     # ---- 两路召回 ----
 
-    def bm25_search(self, query: str, top_k: int) -> list[tuple[str, float]]:
+    def bm25_search(
+        self, query: str, top_k: int, *, doc_ids: set[str] | None = None
+    ) -> list[tuple[str, float]]:
         if top_k <= 0:
             return []
         index = self._load_bm25()
@@ -139,14 +141,26 @@ class Retriever:
         ranked = sorted(
             zip(self._clause_ids, scores, strict=True), key=lambda item: item[1], reverse=True
         )
+        if doc_ids:
+            # 先按文档过滤再截断，否则目标文档可能被其他文档挤出候选池
+            ranked = [
+                (cid, score)
+                for cid, score in ranked
+                if cid in self.records and self.records[cid].doc_id in doc_ids
+            ]
         return [(cid, float(score)) for cid, score in ranked[:top_k] if score > 0]
 
-    def dense_search(self, query: str, top_k: int) -> list[tuple[str, float]]:
+    def dense_search(
+        self, query: str, top_k: int, *, doc_ids: set[str] | None = None
+    ) -> list[tuple[str, float]]:
         if top_k <= 0:
             return []
         collection = self._load_collection()
         vector = embed_texts([query], self.settings)[0]
-        result = collection.query(query_embeddings=[vector], n_results=top_k)
+        query_kwargs: dict[str, object] = {}
+        if doc_ids:
+            query_kwargs["where"] = {"doc_id": {"$in": sorted(doc_ids)}}
+        result = collection.query(query_embeddings=[vector], n_results=top_k, **query_kwargs)
         ids = result.get("ids", [[]])[0]
         distances = result.get("distances", [[]])[0]
         # score 仅用于展示与排查，融合只看排名
@@ -180,8 +194,13 @@ class Retriever:
         """
         if top_k <= 0:
             return []
-        dense = self.dense_search(query, candidates)
-        sparse = self.bm25_search(query, candidates)
+        allowed = set(doc_ids) if doc_ids else None
+        if allowed:
+            dense = self.dense_search(query, candidates, doc_ids=allowed)
+            sparse = self.bm25_search(query, candidates, doc_ids=allowed)
+        else:
+            dense = self.dense_search(query, candidates)
+            sparse = self.bm25_search(query, candidates)
 
         ordered = fuse_rankings(
             [cid for cid, _ in dense],
@@ -195,8 +214,7 @@ class Retriever:
 
         # 先过滤失效编号再截断，避免结果不足 top_k
         pool = [cid for cid, _ in ordered if cid in self.records]
-        if doc_ids:
-            allowed = set(doc_ids)
+        if allowed:
             pool = [cid for cid in pool if self.records[cid].doc_id in allowed]
         pool = pool[: max(self.settings.rerank_candidates, top_k)]
 
