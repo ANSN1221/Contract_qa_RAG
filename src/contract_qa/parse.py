@@ -47,7 +47,11 @@ def load_register(register_path: Path) -> list[dict[str, str]]:
         rows = list(csv.DictReader(fh))
     seen_doc_ids: dict[str, int] = {}
     for lineno, row in enumerate(rows, start=2):  # 第 1 行是表头
-        missing = [field for field in REQUIRED_REGISTER_FIELDS if not row.get(field)]
+        missing = [
+            field
+            for field in REQUIRED_REGISTER_FIELDS
+            if not (row.get(field) or "").strip()
+        ]
         if missing:
             raise ValueError(f"{register_path.name} 第 {lineno} 行缺少字段：{missing}")
         doc_id = row["doc_id"].strip()
@@ -68,6 +72,9 @@ def load_register(register_path: Path) -> list[dict[str, str]]:
                 f"{register_path.name} 第 {lineno} 行 file_name 只能是单个文件名，不能包含路径："
                 f"{file_name!r}"
             )
+        # 统一写回去掉首尾空白后的值，避免校验值与实际落盘/读取键不一致
+        row["doc_id"] = doc_id
+        row["file_name"] = file_name
     return rows
 
 

@@ -44,6 +44,30 @@ def test_invalid_doc_id_rejected(tmp_path: Path, doc_id: str):
     assert "doc_id" in str(exc.value)
 
 
+def test_whitespace_only_file_name_rejected(tmp_path: Path):
+    path = _write_register(tmp_path, [["DOC001", "   ", "合同", "标题", "ready"]])
+    with pytest.raises(ValueError) as exc:
+        load_register(path)
+    assert "第 2 行" in str(exc.value)
+    assert "file_name" in str(exc.value)
+
+
+def test_register_values_are_trimmed_before_use(tmp_path: Path):
+    path = _write_register(
+        tmp_path, [[" DOC001 ", " contract.pdf ", "合同", "标题", "ready"]]
+    )
+    rows = load_register(path)
+    assert rows == [
+        {
+            "doc_id": "DOC001",
+            "file_name": "contract.pdf",
+            "document_type": "合同",
+            "title": "标题",
+            "status": "ready",
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     "file_name", ["../outside.pdf", "/etc/passwd", "sub/contract.pdf", "..", "."]
 )
