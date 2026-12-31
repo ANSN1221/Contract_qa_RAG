@@ -97,6 +97,32 @@ class GraphOutputCoercionTest(unittest.TestCase):
         self.assertIs(out["answerable"], False)
         self.assertEqual(out["citation_ids"], [])
 
+    def test_verify_coerces_string_supported_false(self):
+        reply = ChatResult(
+            content=json.dumps(
+                {
+                    "supported": "false",
+                    "problems": ["答案包含引用条款未写的推断"],
+                    "fix_hint": "删除推断",
+                },
+                ensure_ascii=False,
+            ),
+            prompt_tokens=1,
+            completion_tokens=1,
+        )
+        with mock.patch("contract_qa.graph.chat", return_value=reply):
+            out = self._graph()._verify(
+                {
+                    "question": "怎么付款？",
+                    "answer": "分三次支付",
+                    "answerable": True,
+                    "citation_ids": ["DOC001-C0001"],
+                    "hits": [{"clause_id": "DOC001-C0001", "score": 1.0}],
+                }
+            )
+        self.assertEqual(out["verify_problems"], ["答案包含引用条款未写的推断"])
+        self.assertEqual(out["verify_feedback"], "删除推断")
+
     def test_rewrite_string_queries_becomes_single_query(self):
         reply = ChatResult(
             content='{"queries": "付款方式"}', prompt_tokens=1, completion_tokens=1

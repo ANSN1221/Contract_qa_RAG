@@ -514,7 +514,7 @@ class QAGraph:
                 payload = _parse_json(result.content)
                 if payload is None:
                     verify_error = f"校验输出不是合法 JSON：{result.content[:120]}"
-                elif not bool(payload.get("supported", True)):
+                elif not _as_bool(payload.get("supported", True), True):
                     problems.extend(_as_str_list(payload.get("problems")))
                     feedback = str(payload.get("fix_hint") or "").strip()
                     if not problems:
