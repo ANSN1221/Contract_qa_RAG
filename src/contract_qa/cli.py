@@ -148,6 +148,13 @@ def run_index(rebuild: bool) -> int:
     return 0
 
 
+def format_page_range(page_start: int, page_end: int) -> str:
+    """引用页码展示：单页不重复写成「第1-1页」。"""
+    if page_start == page_end:
+        return f"第{page_start}页"
+    return f"第{page_start}-{page_end}页"
+
+
 def run_ask(question: str, top_k: int, show_hits: bool, use_agent: bool = False) -> int:
     try:
         if use_agent:
@@ -181,7 +188,8 @@ def run_ask(question: str, top_k: int, show_hits: bool, use_agent: bool = False)
     if result.citations:
         print("\n引用：")
         for index, cite in enumerate(result.citations, start=1):
-            print(f"  [{index}] {cite['label']} · 第{cite['page_start']}-{cite['page_end']}页")
+            pages = format_page_range(cite["page_start"], cite["page_end"])
+            print(f"  [{index}] {cite['label']} · {pages}")
             snippet = str(cite["text"])[:100].replace("\n", " ")
             print(f"      {snippet}……")
     if result.citation_violations:
