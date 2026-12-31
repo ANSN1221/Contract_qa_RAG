@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from pathlib import Path
 from typing import cast
 
@@ -17,6 +18,8 @@ from contract_qa.text import build_lines, extract_pages, page_stats
 
 REGISTER_NAME = "document-register.csv"
 REQUIRED_REGISTER_FIELDS = ("doc_id", "file_name")
+# doc_id 会直接拼成输出文件名，只允许安全字符，杜绝 ../ 或路径分隔符
+_DOC_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 def parse_document(pdf_path: Path, doc_id: str) -> ParseResult:
@@ -42,10 +45,29 @@ def load_register(register_path: Path) -> list[dict[str, str]]:
         raise FileNotFoundError(f"缺少登记表：{register_path}")
     with register_path.open(encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
+    seen_doc_ids: dict[str, int] = {}
     for lineno, row in enumerate(rows, start=2):  # 第 1 行是表头
         missing = [field for field in REQUIRED_REGISTER_FIELDS if not row.get(field)]
         if missing:
             raise ValueError(f"{register_path.name} 第 {lineno} 行缺少字段：{missing}")
+        doc_id = row["doc_id"].strip()
+        if not _DOC_ID_PATTERN.match(doc_id):
+            raise ValueError(
+                f"{register_path.name} 第 {lineno} 行 doc_id 非法：{doc_id!r}，"
+                "只允许字母、数字、下划线和连字符"
+            )
+        if doc_id in seen_doc_ids:
+            raise ValueError(
+                f"{register_path.name} 第 {lineno} 行 doc_id 重复：{doc_id}"
+                f"（首次出现在第 {seen_doc_ids[doc_id]} 行）"
+            )
+        seen_doc_ids[doc_id] = lineno
+        file_name = row["file_name"].strip()
+        if Path(file_name).name != file_name or file_name in {".", ".."}:
+            raise ValueError(
+                f"{register_path.name} 第 {lineno} 行 file_name 只能是单个文件名，不能包含路径："
+                f"{file_name!r}"
+            )
     return rows
 
 
@@ -104,7 +126,8 @@ def run_parse(project_root: Path, out_dir: Path | None = None) -> dict[str, obje
         manifest.append(summary)
 
     manifest_path = out_dir / "manifest.json"
-    manifest_path.write_text(
+    manifest_tmp = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+    manifest_tmp.write_text(
         json.dumps(
             {"documents": manifest, "skipped": skipped, "stale_files": stale_files},
             ensure_ascii=False,
@@ -112,6 +135,7 @@ def run_parse(project_root: Path, out_dir: Path | None = None) -> dict[str, obje
         ),
         encoding="utf-8",
     )
+    manifest_tmp.replace(manifest_path)
     return {
         "manifest": manifest,
         "skipped": skipped,
