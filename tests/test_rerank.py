@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import unittest
 from unittest.mock import patch
 
@@ -78,6 +79,31 @@ class RerankParseTest(unittest.TestCase):
 
     def test_non_numeric_score_rejected(self):
         payload = {"results": [{"index": 0, "relevance_score": "high"}]}
+        with patch("contract_qa.rerank.post_json", return_value=payload):
+            with self.assertRaises(ApiError):
+                rerank("问题", candidates(), settings=FakeSettings())
+
+    def test_non_finite_scores_dropped(self):
+        payload = {
+            "results": [
+                {"index": 0, "relevance_score": float("nan")},
+                {"index": 1, "relevance_score": float("inf")},
+                {"index": 2, "relevance_score": 0.7},
+            ]
+        }
+        with patch("contract_qa.rerank.post_json", return_value=payload):
+            result = rerank("问题", candidates(), settings=FakeSettings())
+        self.assertEqual([cid for cid, _ in result.ranking], ["c2"])
+        self.assertEqual(result.missing, ["c0", "c1"])
+        self.assertTrue(all(math.isfinite(score) for _, score in result.ranking))
+
+    def test_all_non_finite_scores_raise(self):
+        payload = {
+            "results": [
+                {"index": 0, "relevance_score": float("nan")},
+                {"index": 1, "relevance_score": float("-inf")},
+            ]
+        }
         with patch("contract_qa.rerank.post_json", return_value=payload):
             with self.assertRaises(ApiError):
                 rerank("问题", candidates(), settings=FakeSettings())
