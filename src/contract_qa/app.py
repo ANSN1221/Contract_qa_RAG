@@ -98,9 +98,17 @@ def render_hits(result: GraphResult) -> None:
     st.dataframe(rows, width="stretch", hide_index=True)
 
 
-def run_ask(runner, question: str, top_k: int, history: list[dict]) -> tuple[GraphResult, float]:
+def run_ask(
+    runner,
+    question: str,
+    top_k: int,
+    history: list[dict],
+    use_rerank: bool | None = None,
+) -> tuple[GraphResult, float]:
     started = time.perf_counter()
-    result = runner.ask(question, top_k=top_k, history=history)
+    result = runner.ask(
+        question, top_k=top_k, history=history, use_rerank=use_rerank
+    )
     return result, time.perf_counter() - started
 
 
@@ -114,11 +122,22 @@ def main() -> None:
     st.session_state.setdefault("turns", [])
     turns: list[dict] = st.session_state["turns"]
 
+    settings = get_settings()
+
     with st.sidebar:
         st.subheader("设置")
         mode_label = st.radio("问答模式", list(MODE_LABELS), index=0)
         mode = MODE_LABELS[mode_label]
         top_k = st.slider("召回条数", min_value=4, max_value=16, value=8, step=1)
+        use_rerank = st.toggle(
+            "启用重排（更准，更慢）",
+            value=settings.rerank_enabled,
+            disabled=not settings.has_rerank,
+            help=(
+                "配置 RERANK_API_KEY / RERANK_BASE_URL 后可用；"
+                "重排失败会自动退回融合顺序并在结果中提示。"
+            ),
+        )
         show_hits = st.checkbox("显示召回明细", value=False)
         if st.button("清空对话", width="stretch"):
             st.session_state["turns"] = []
@@ -129,7 +148,6 @@ def main() -> None:
         if mode == "agent":
             st.caption("提示：Agent 每题成本约为固定链路的 4 倍。")
 
-        settings = get_settings()
         st.divider()
         ready = settings.has_llm and settings.has_embedding
         st.caption("接口状态：" + ("已配置" if ready else "缺少密钥，请检查 .env"))
@@ -161,7 +179,13 @@ def main() -> None:
                     {"question": item["question"], "answer": item["result"].answer}
                     for item in turns
                 ]
-                result, elapsed = run_ask(runner, question, top_k, history)
+                result, elapsed = run_ask(
+                    runner,
+                    question,
+                    top_k,
+                    history,
+                    use_rerank=use_rerank,
+                )
             st.session_state["warmed"] = True
         except FileNotFoundError as exc:
             st.error(

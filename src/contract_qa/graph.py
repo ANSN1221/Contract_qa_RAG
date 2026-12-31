@@ -316,6 +316,12 @@ class QAGraph:
                 ):
                     merged[hit.clause_id] = hit
         hits = sorted(merged.values(), key=lambda h: h.sort_key, reverse=True)[:top_k]
+        rerank_error = getattr(self.retriever, "rerank_error", "")
+        if rerank_error:
+            log.warning("rerank_fallback", error=rerank_error)
+        node_errors = state.get("node_errors", [])
+        if rerank_error:
+            node_errors = _with_error(state, f"rerank: {rerank_error}")
         log.info("retrieve", merged=len(merged), kept=len(hits), top_k=top_k)
         return {
             "hits": [
@@ -328,6 +334,7 @@ class QAGraph:
                 }
                 for h in hits
             ],
+            "node_errors": node_errors,
             "timings": _timed(state, "retrieve", started),
         }
 
@@ -559,11 +566,21 @@ class QAGraph:
     # ---------- 对外 ----------
 
     def ask(
-        self, question: str, top_k: int = 8, history: list[dict] | None = None
+        self,
+        question: str,
+        top_k: int = 8,
+        history: list[dict] | None = None,
+        *,
+        use_rerank: bool | None = None,
     ) -> GraphResult:
-        state = self.app.invoke(
-            {"question": question, "top_k": top_k, "history": history or []}
-        )
+        initial_state: QAState = {
+            "question": question,
+            "top_k": top_k,
+            "history": history or [],
+        }
+        if use_rerank is not None:
+            initial_state["use_rerank"] = use_rerank
+        state = self.app.invoke(initial_state)
         hits = self._hits_from_state(state)
         citations, violations = map_citations(state.get("citation_ids", []), hits)
 
