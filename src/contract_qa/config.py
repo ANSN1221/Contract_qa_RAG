@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -78,6 +79,8 @@ def _env_float(name: str, default: float) -> float:
         value = float(raw)
     except ValueError as exc:
         raise ConfigError(f"{name} 需要数字，当前为 {raw!r}") from exc
+    if not math.isfinite(value):
+        raise ConfigError(f"{name} 必须是有限数字，当前为 {raw!r}")
     if value < 0:
         raise ConfigError(f"{name} 不能为负数，当前为 {value}")
     return value
@@ -152,7 +155,8 @@ class Settings:
 
     @property
     def has_embedding(self) -> bool:
-        return bool(self.embedding_api_key)
+        # 只有密钥没有地址时 POST 会落到无协议的相对 URL，不能算「已配置」
+        return bool(self.embedding_api_key and self.embedding_base_url)
 
     @property
     def has_rerank(self) -> bool:
@@ -201,6 +205,10 @@ def get_settings() -> Settings:
     # 重排与向量化通常同一家供应商，未单独配置时直接复用，避免多填一份密钥
     rerank_key = os.environ.get("RERANK_API_KEY", "") or embedding_key
     rerank_base = (os.environ.get("RERANK_BASE_URL", "") or embedding_base).rstrip("/")
+    bm25_weight = _env_float("BM25_WEIGHT", 1.0)
+    dense_weight = _env_float("DENSE_WEIGHT", 1.0)
+    if bm25_weight == 0 and dense_weight == 0:
+        raise ConfigError("BM25_WEIGHT 与 DENSE_WEIGHT 不能同时为 0，否则检索永远返回空")
     return Settings(
         llm_api_key=os.environ.get("LLM_API_KEY", ""),
         llm_base_url=(os.environ.get("LLM_BASE_URL") or "https://api.deepseek.com/v1").rstrip("/"),
@@ -211,8 +219,8 @@ def get_settings() -> Settings:
         chroma_path=PROJECT_ROOT / os.environ.get("CHROMA_PATH", "./chroma"),
         processed_dir=PROJECT_ROOT / os.environ.get("PROCESSED_DIR", "data/processed"),
         # 权重在这里读：load_env() 已执行，.env 与进程环境变量都能生效
-        bm25_weight=_env_float("BM25_WEIGHT", 1.0),
-        dense_weight=_env_float("DENSE_WEIGHT", 1.0),
+        bm25_weight=bm25_weight,
+        dense_weight=dense_weight,
         rerank_enabled=_env_bool("RERANK_ENABLED", False),
         rerank_model=os.environ.get("RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
         rerank_api_key=rerank_key,
