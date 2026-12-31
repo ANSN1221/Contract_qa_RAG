@@ -132,6 +132,38 @@ class GraphOutputCoercionTest(unittest.TestCase):
         self.assertEqual(out["queries"], ["付款方式"])
 
 
+class GraphConcurrencyTest(unittest.TestCase):
+    def test_concurrent_ask_is_serialized_on_shared_graph(self):
+        active = 0
+        peak = 0
+        guard = threading.Lock()
+
+        class SlowApp:
+            def invoke(self, state):
+                nonlocal active, peak
+                with guard:
+                    active += 1
+                    peak = max(peak, active)
+                time.sleep(0.03)
+                with guard:
+                    active -= 1
+                return {"answer": "ok", "answerable": False}
+
+        graph = QAGraph(settings=mock.Mock(), retriever=_Retriever())
+        graph.app = SlowApp()
+        results: list[object] = []
+        threads = [
+            threading.Thread(target=lambda: results.append(graph.ask("怎么付款？")))
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(results), 2)
+        self.assertEqual(peak, 1)
+
+
 class AgentRobustnessTest(unittest.TestCase):
     def _settings(self, verify_llm: bool = True) -> mock.Mock:
         settings = mock.Mock()

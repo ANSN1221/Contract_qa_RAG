@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import TypedDict
@@ -264,6 +265,8 @@ class QAGraph:
         self.settings = settings or get_settings()
         self.retriever = retriever or get_retriever()
         self.app = self._build()
+        # Streamlit 多会话共享同一个 QAGraph，retriever.rerank_error 等可变状态需要串行化
+        self._ask_lock = threading.Lock()
 
     # ---------- 节点 ----------
 
@@ -592,6 +595,12 @@ class QAGraph:
     # ---------- 对外 ----------
 
     def ask(
+        self, question: str, top_k: int = 8, history: list[dict] | None = None
+    ) -> GraphResult:
+        with self._ask_lock:
+            return self._ask_locked(question, top_k, history)
+
+    def _ask_locked(
         self, question: str, top_k: int = 8, history: list[dict] | None = None
     ) -> GraphResult:
         state = self.app.invoke(
