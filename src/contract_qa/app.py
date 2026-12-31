@@ -131,7 +131,7 @@ def main() -> None:
         top_k = st.slider("召回条数", min_value=4, max_value=16, value=8, step=1)
         use_rerank = st.toggle(
             "启用重排（更准，更慢）",
-            value=settings.rerank_enabled,
+            value=settings.rerank_enabled and settings.has_rerank,
             disabled=not settings.has_rerank,
             help=(
                 "配置 RERANK_API_KEY / RERANK_BASE_URL 后可用；"
