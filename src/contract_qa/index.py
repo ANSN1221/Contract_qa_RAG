@@ -166,16 +166,28 @@ def build_bm25(records: list[ClauseRecord], settings: Settings | None = None) ->
     return target
 
 
+def _is_missing_collection(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return "not found" in message or "not exist" in message or "does not exist" in message
+
+
 def _drop_collection(client, name: str) -> None:
     """删除集合。只有「不存在」可以忽略，其余失败必须抛出。"""
     try:
         client.delete_collection(name)
     except Exception as exc:
-        message = str(exc).lower()
-        if "not found" in message or "not exist" in message or "does not exist" in message:
+        if _is_missing_collection(exc):
             return
         raise
 
+
+def _get_collection(client, name: str):
+    try:
+        return client.get_collection(name=name)
+    except Exception as exc:
+        if _is_missing_collection(exc):
+            return None
+        raise
 
 def _add_in_batches(collection, records: list[ClauseRecord], vectors: list[list[float]]) -> None:
     batch = 128
@@ -193,8 +205,9 @@ def build_chroma(records: list[ClauseRecord], settings: Settings | None = None) 
     """建向量索引。返回写入条数。
 
     顺序很关键：先完成全部远程向量化，再动旧集合。
-    新索引先写进 staging 集合并校验条数，通过后才替换正式集合，
-    因此远程调用失败不会让线上索引消失。
+    新索引先写进 staging 集合并校验条数；替换时通过 Chroma 的集合重命名做
+    「旧集合 → backup，staging → 正式名」，任一步失败都尝试把旧集合改回正式名，
+    因此不只是远程调用失败，连数据库写入失败也不会把线上索引弄没。
     """
     import chromadb
 
@@ -206,25 +219,68 @@ def build_chroma(records: list[ClauseRecord], settings: Settings | None = None) 
         raise RuntimeError(f"向量条数 {len(vectors)} 与条款条数 {len(records)} 不一致")
 
     staging_name = f"{COLLECTION_NAME}__staging"
+    backup_name = f"{COLLECTION_NAME}__backup"
     metadata = {"hnsw:space": "cosine"}
     _drop_collection(client, staging_name)
+    _drop_collection(client, backup_name)
     staging = client.create_collection(name=staging_name, metadata=metadata)
-    _add_in_batches(staging, records, vectors)
-    if staging.count() != len(records):
-        raise RuntimeError(f"临时集合条数 {staging.count()} 与条款条数 {len(records)} 不一致")
+    try:
+        _add_in_batches(staging, records, vectors)
+        if staging.count() != len(records):
+            raise RuntimeError(f"临时集合条数 {staging.count()} 与条款条数 {len(records)} 不一致")
+    except Exception as exc:
+        # 新索引都没写完整时旧集合完全没动；清掉半截 staging，避免残留误导
+        try:
+            _drop_collection(client, staging_name)
+        except Exception:
+            pass
+        raise RuntimeError(f"临时集合构建失败：{exc}；旧索引保持不变") from exc
+
+    old = _get_collection(client, COLLECTION_NAME)
+    old_backed_up = False
+    if old is not None:
+        try:
+            old.modify(name=backup_name)
+            old_backed_up = True
+        except Exception as exc:
+            try:
+                _drop_collection(client, staging_name)
+            except Exception:
+                pass
+            raise RuntimeError(f"无法暂存旧集合：{exc}；旧索引保持不变") from exc
 
     try:
-        _drop_collection(client, COLLECTION_NAME)
-        collection = client.create_collection(name=COLLECTION_NAME, metadata=metadata)
-        _add_in_batches(collection, records, vectors)
+        staging.modify(name=COLLECTION_NAME)
+        collection = client.get_collection(name=COLLECTION_NAME)
         if collection.count() != len(records):
             raise RuntimeError(
                 f"正式集合条数 {collection.count()} 与条款条数 {len(records)} 不一致"
             )
     except Exception as exc:
+        restore_error = ""
+        # 如果 staging 已经改成正式名，先把它挪回 staging 给旧集合让位
+        current = None
+        try:
+            current = _get_collection(client, COLLECTION_NAME)
+            if current is not None:
+                current.modify(name=staging_name)
+        except Exception as move_exc:
+            restore_error = f"新集合移回 staging 失败：{move_exc}"
+        if old_backed_up:
+            try:
+                backup = client.get_collection(name=backup_name)
+                backup.modify(name=COLLECTION_NAME)
+                note = "已回滚到旧索引"
+            except Exception as restore_exc:
+                restore_error = restore_error or f"旧索引改回正式名失败：{restore_exc}"
+                note = f"回滚未完成，旧索引在 {backup_name}"
+        else:
+            note = "原无旧索引，已回到无正式索引状态"
+        detail = f"；{restore_error}" if restore_error else ""
         raise RuntimeError(
-            f"正式集合替换失败：{exc}。完整新索引仍保留在 {staging_name}，可据此恢复"
+            f"正式集合替换失败：{exc}。{note}；完整新索引保留在 {staging_name}{detail}"
         ) from exc
 
-    _drop_collection(client, staging_name)
+    if old_backed_up:
+        _drop_collection(client, backup_name)
     return len(records)
