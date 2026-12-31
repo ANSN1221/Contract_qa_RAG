@@ -15,6 +15,7 @@ import streamlit as st
 
 from contract_qa.config import get_settings
 from contract_qa.graph import GraphResult
+from contract_qa.presentation import answer_status, format_page_range, summarize_manifest
 
 st.set_page_config(page_title="合同条款问答", layout="wide")
 
@@ -27,7 +28,7 @@ EXAMPLES = (
     "试试这些：\n"
     "- 食品安全抽检的样品要在多少个工作日内检完？\n"
     "- 疫苗项目投标要交保证金吗？\n"
-    "- 这个项目的环境影响评价批复文号是多少？（应该拒答）\n"
+    "- 这个项目的环境影响评价批复文号是多少？（应该拒答）\n\n"
     "多轮可以接着问：「那履约保证金呢？」"
 )
 
@@ -53,12 +54,8 @@ def render_metrics(result: GraphResult, elapsed: float) -> None:
 
 
 def render_answer(result: GraphResult, elapsed: float) -> None:
-    if result.answerable:
-        st.success("可回答 · 已给出引用")
-    elif result.route == "out_of_scope":
-        st.info("超出范围：这个问题不需要查合同条款")
-    else:
-        st.warning("未在所给条款中找到依据（正确拒答）")
+    status = answer_status(result)
+    getattr(st, status.level)(status.text)
 
     st.markdown(result.answer)
     render_metrics(result, elapsed)
@@ -66,7 +63,8 @@ def render_answer(result: GraphResult, elapsed: float) -> None:
     if result.citations:
         st.markdown("**引用出处**")
         for index, cite in enumerate(result.citations, start=1):
-            label = f"[{index}] {cite['label']} · 第 {cite['page_start']}-{cite['page_end']} 页"
+            pages = format_page_range(cite["page_start"], cite["page_end"])
+            label = f"[{index}] {cite['label']} · {pages}"
             with st.expander(label, expanded=index == 1):
                 st.text(str(cite["text"]))
 
@@ -106,9 +104,10 @@ def run_ask(runner, question: str, top_k: int, history: list[dict]) -> tuple[Gra
 
 def main() -> None:
     st.title("合同条款问答")
+    corpus = summarize_manifest(get_settings().processed_dir)
     st.caption(
         "每条回答都给出文件名 · 章节 · 条款 · 页码，点开引用可直接核对原文。"
-        "问答基于 10 份公开招标与合同文件，共 766 条条款。"
+        + (corpus or "当前未读取到索引清单。")
     )
 
     st.session_state.setdefault("turns", [])
