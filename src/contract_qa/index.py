@@ -84,6 +84,32 @@ class ClauseRecord:
         return " · ".join(parts)
 
 
+def _validate_row_types(row: dict, name: str, lineno: int) -> None:
+    """字段存在的下一道关：类型不对时给出文件与行号，而不是让后续代码抛裸异常。"""
+    location = f"{name} 第 {lineno} 行"
+    for field in ("clause_id", "doc_id"):
+        if not isinstance(row[field], str) or not row[field].strip():
+            raise ValueError(f"{location} {field} 必须是非空字符串")
+    for field in ("clause_no", "text"):
+        if not isinstance(row[field], str):
+            raise ValueError(f"{location} {field} 必须是字符串")
+    chapter_path = row["chapter_path"]
+    if not isinstance(chapter_path, list) or not all(
+        isinstance(item, str) for item in chapter_path
+    ):
+        raise ValueError(f"{location} chapter_path 必须是字符串数组")
+    for field in ("page_start", "page_end"):
+        value = row[field]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{location} {field} 必须是整数")
+        if value < 0:
+            raise ValueError(f"{location} {field} 不能为负数")
+    if row["page_start"] > row["page_end"]:
+        raise ValueError(
+            f"{location} page_start({row['page_start']}) 不能大于 page_end({row['page_end']})"
+        )
+
+
 def read_clause_rows(path: Path) -> list[dict]:
     """读一份条款 JSONL，带行号报错与结构校验。脚本与建索引用同一套，避免各写一份。"""
     if not path.exists():
@@ -101,8 +127,7 @@ def read_clause_rows(path: Path) -> list[dict]:
         missing = [field for field in REQUIRED_ROW_FIELDS if field not in row]
         if missing:
             raise ValueError(f"{path.name} 第 {lineno} 行缺少字段：{missing}")
-        if not isinstance(row["chapter_path"], list):
-            raise ValueError(f"{path.name} 第 {lineno} 行 chapter_path 必须是数组")
+        _validate_row_types(row, path.name, lineno)
         rows.append(row)
     return rows
 
@@ -116,12 +141,26 @@ def load_records(settings: Settings | None = None) -> list[ClauseRecord]:
     if manifest_path.exists():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            for doc in manifest.get("documents", []):
-                titles[doc["doc_id"]] = doc.get("title", "")
-                short_names[doc["doc_id"]] = doc.get("short_name", "")
-        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+            if not isinstance(manifest, dict):
+                raise ValueError("manifest.json 顶层必须是对象")
+            documents = manifest.get("documents", [])
+            if not isinstance(documents, list):
+                raise ValueError("manifest.json 的 documents 必须是数组")
+            for doc in documents:
+                if not isinstance(doc, dict):
+                    continue
+                doc_id = doc.get("doc_id")
+                if not isinstance(doc_id, str) or not doc_id:
+                    continue
+                title = doc.get("title")
+                short_name = doc.get("short_name")
+                titles[doc_id] = title if isinstance(title, str) else ""
+                short_names[doc_id] = short_name if isinstance(short_name, str) else ""
+        except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
             # 标题只影响展示，不应让检索整个不可用；但必须显式告警
             warnings.warn(f"manifest.json 解析失败，文档标题将留空：{exc}", stacklevel=2)
+            titles.clear()
+            short_names.clear()
 
     records: list[ClauseRecord] = []
     seen: dict[str, str] = {}
