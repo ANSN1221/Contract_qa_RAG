@@ -218,6 +218,9 @@ class ContractAgent:
     def ask(
         self, question: str, top_k: int = 8, history: list[dict] | None = None
     ) -> GraphResult:
+        ensure_ready = getattr(self.retriever, "ensure_ready", None)
+        if ensure_ready is not None:
+            ensure_ready()  # 缺条款/索引时先给出可操作提示，不浪费工具调用
         started = time.perf_counter()
         self._seen = {}
         self._tool_log = []

@@ -561,6 +561,9 @@ class QAGraph:
     def ask(
         self, question: str, top_k: int = 8, history: list[dict] | None = None
     ) -> GraphResult:
+        ensure_ready = getattr(self.retriever, "ensure_ready", None)
+        if ensure_ready is not None:
+            ensure_ready()  # 缺条款/索引时在调用 LLM 前失败，给出可操作提示
         state = self.app.invoke(
             {"question": question, "top_k": top_k, "history": history or []}
         )
