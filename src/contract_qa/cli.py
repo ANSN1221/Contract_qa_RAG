@@ -11,7 +11,6 @@ from contract_qa.config import PROJECT_ROOT, get_settings
 
 REQUIRED_DIRECTORIES = (
     "data/raw",
-    "data/processed",
     "docs",
     "src/contract_qa",
     "tests",
@@ -51,6 +50,11 @@ def run_check() -> int:
     scanned = sum(1 for row in rows if row.get("status") == "scan_only")
 
     print("目录结构：通过")
+    processed_dir = PROJECT_ROOT / "data" / "processed"
+    print(
+        "data/processed："
+        + ("已生成" if processed_dir.is_dir() else "未生成（运行 contract-qa parse 后自动创建）")
+    )
     print(f"data/raw PDF：{len(documents)} 份")
     print(f"登记表：{len(rows)} 行（可解析 {ready} / 纯扫描 {scanned}）")
 

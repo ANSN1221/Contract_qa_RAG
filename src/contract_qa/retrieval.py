@@ -127,6 +127,42 @@ class Retriever:
             self._collection = client.get_collection(COLLECTION_NAME)
         return self._collection
 
+    def ensure_ready(self) -> None:
+        """在调用任何 LLM 之前确认条款、BM25 与向量索引已就绪。
+
+        缺少产物时抛出带下一步命令的 FileNotFoundError，避免先花两次模型调用做
+        route/rewrite，最后却把 Chroma 的原始 NotFoundError 甩给用户。
+        """
+        if not self.records:
+            raise FileNotFoundError(
+                f"没有可检索的条款文件（{self.settings.processed_dir}/DOC*.jsonl），"
+                "请先运行 contract-qa parse 解析 PDF"
+            )
+        self._load_bm25()
+        if self.dense_weight <= 0:
+            return
+        if not self.settings.chroma_path.exists():
+            raise FileNotFoundError(
+                f"缺少向量索引目录 {self.settings.chroma_path}，请先运行 contract-qa index 建立索引"
+            )
+        try:
+            self._load_collection()
+        except Exception as exc:
+            from chromadb.errors import NotFoundError
+
+            if isinstance(exc, NotFoundError):
+                raise FileNotFoundError(
+                    f"缺少向量索引集合「{COLLECTION_NAME}」（{self.settings.chroma_path}），"
+                    "请先运行 contract-qa index 建立索引"
+                ) from exc
+            raise
+        if not getattr(self.settings, "has_embedding", True):
+            raise ApiError(
+                "缺少 EMBEDDING_API_KEY：已建向量索引但无法向量化查询，"
+                "请在 .env 配置后重试",
+                retryable=False,
+            )
+
     # ---- 两路召回 ----
 
     def bm25_search(self, query: str, top_k: int) -> list[tuple[str, float]]:
@@ -144,7 +180,17 @@ class Retriever:
     def dense_search(self, query: str, top_k: int) -> list[tuple[str, float]]:
         if top_k <= 0:
             return []
-        collection = self._load_collection()
+        try:
+            collection = self._load_collection()
+        except Exception as exc:
+            from chromadb.errors import NotFoundError
+
+            if isinstance(exc, NotFoundError):
+                raise FileNotFoundError(
+                    f"缺少向量索引集合「{COLLECTION_NAME}」（{self.settings.chroma_path}），"
+                    "请先运行 contract-qa index 建立索引"
+                ) from exc
+            raise
         vector = embed_texts([query], self.settings)[0]
         result = collection.query(query_embeddings=[vector], n_results=top_k)
         ids = result.get("ids", [[]])[0]
@@ -180,8 +226,10 @@ class Retriever:
         """
         if top_k <= 0:
             return []
-        dense = self.dense_search(query, candidates)
-        sparse = self.bm25_search(query, candidates)
+        # 权重为 0 的通路完全不调用：既符合加权 RRF 的语义，也避免为无效通路
+        # 白花 Embedding 请求，或在没有向量索引时被它拖垮 BM25-only 查询。
+        dense = self.dense_search(query, candidates) if self.dense_weight > 0 else []
+        sparse = self.bm25_search(query, candidates) if self.bm25_weight > 0 else []
 
         ordered = fuse_rankings(
             [cid for cid, _ in dense],
