@@ -149,7 +149,11 @@ class ContractAgent:
         if not query:
             return "缺少 query 参数"
         top_k = int(args.get("top_k") or 8)
-        hits = self.retriever.search(query, top_k=max(1, min(top_k, 20)))
+        search_kwargs: dict[str, object] = {"top_k": max(1, min(top_k, 20))}
+        use_rerank = getattr(self, "_use_rerank", None)
+        if use_rerank is not None:
+            search_kwargs["use_rerank"] = use_rerank
+        hits = self.retriever.search(query, **search_kwargs)
         for hit in hits:
             self._seen[hit.clause_id] = hit
         rows = [
@@ -216,13 +220,19 @@ class ContractAgent:
     # ---------- 主循环 ----------
 
     def ask(
-        self, question: str, top_k: int = 8, history: list[dict] | None = None
+        self,
+        question: str,
+        top_k: int = 8,
+        history: list[dict] | None = None,
+        *,
+        use_rerank: bool | None = None,
     ) -> GraphResult:
         started = time.perf_counter()
         self._seen = {}
         self._tool_log = []
         self._prompt_tokens = 0
         self._completion_tokens = 0
+        self._use_rerank = use_rerank
 
         messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
         # 带上最近两轮：让「那履约保证金呢」这类追问能落到具体对象上
@@ -371,6 +381,9 @@ class ContractAgent:
         )
         problems = self._verify(answer, answerable, citation_ids, hits, violations)
         result.verify_problems = problems
+        rerank_error = getattr(self.retriever, "rerank_error", "")
+        if rerank_error and not any(e.startswith("rerank:") for e in result.node_errors):
+            result.node_errors = [*result.node_errors, f"rerank: {rerank_error}"]
         result.needs_review, result.review_reasons = self._review(result)
         return result
 

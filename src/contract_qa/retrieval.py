@@ -180,6 +180,8 @@ class Retriever:
         """
         if top_k <= 0:
             return []
+        # 每次检索重新判定，避免上一次重排失败的遗留错误粘到禁用重排的检索上
+        self.rerank_error = ""
         dense = self.dense_search(query, candidates)
         sparse = self.bm25_search(query, candidates)
 
