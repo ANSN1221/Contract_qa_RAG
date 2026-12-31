@@ -141,3 +141,49 @@ def test_manifest_valid_title_loaded(tmp_path: Path):
     records = load_records(settings)
     assert records[0].doc_title == "采购合同"
     assert records[0].short_name == "采购合同"
+
+
+def test_manifest_filters_skipped_scanned_and_stale_documents(tmp_path: Path):
+    settings = _settings(tmp_path)
+    settings.processed_dir.mkdir(parents=True)
+    for doc_id in ("DOC001", "DOC002", "DOC003", "DOC999"):
+        _write_jsonl(
+            settings.processed_dir / f"{doc_id}.jsonl",
+            [_row(clause_id=f"{doc_id}-C0001", doc_id=doc_id)],
+        )
+    (settings.processed_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "documents": [
+                    {"doc_id": "DOC001", "title": "有效合同"},
+                    {"doc_id": "DOC002", "title": "扫描件", "scanned": True},
+                ],
+                "skipped": [{"doc_id": "DOC003", "reason": "文件缺失"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    records = load_records(settings)
+
+    assert [record.clause_id for record in records] == ["DOC001-C0001"]
+    assert records[0].doc_title == "有效合同"
+
+
+def test_manifest_with_only_skipped_docs_loads_no_stale_jsonl(tmp_path: Path):
+    settings = _settings(tmp_path)
+    settings.processed_dir.mkdir(parents=True)
+    _write_jsonl(settings.processed_dir / "DOC001.jsonl", [_row()])
+    (settings.processed_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "documents": [],
+                "skipped": [{"doc_id": "DOC001", "reason": "文件缺失"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    assert load_records(settings) == []
