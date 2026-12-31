@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "chromadb>=0.5,<2",
-  "langgraph>=0.2,<1",
+  "langgraph>=1.0,<2",
   "numpy>=1.26,<3",
   "pydantic>=2.9,<3",
   "pymupdf>=1.24,<2",
@@ -21,7 +21,7 @@ contract-qa = "contract_qa.cli:main"
 [dependency-groups]
 dev = [
   "langchain-text-splitters>=0.3,<2",
-  "pytest>=8,<9",
+  "pytest>=9,<10",
   "ruff>=0.8,<1",
 ]
 
