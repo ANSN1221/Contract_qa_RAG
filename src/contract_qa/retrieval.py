@@ -66,6 +66,15 @@ def fuse_rankings(
     return sorted(fused.items(), key=lambda item: item[1], reverse=True)
 
 
+def _is_collection_not_found(exc: Exception) -> bool:
+    """判断 Chroma 异常是否为旧集合句柄已失效（重建索引后常见）。"""
+    try:
+        from chromadb.errors import NotFoundError
+    except Exception:  # pragma: no cover - chromadb 未安装时由上层导入报错
+        return False
+    return isinstance(exc, NotFoundError)
+
+
 class Retriever:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -146,7 +155,15 @@ class Retriever:
             return []
         collection = self._load_collection()
         vector = embed_texts([query], self.settings)[0]
-        result = collection.query(query_embeddings=[vector], n_results=top_k)
+        try:
+            result = collection.query(query_embeddings=[vector], n_results=top_k)
+        except Exception as exc:
+            # 索引重建会用新 UUID 集合替换旧集合；长驻进程缓存的旧句柄需要重载一次
+            if not _is_collection_not_found(exc):
+                raise
+            self._collection = None
+            collection = self._load_collection()
+            result = collection.query(query_embeddings=[vector], n_results=top_k)
         ids = result.get("ids", [[]])[0]
         distances = result.get("distances", [[]])[0]
         # score 仅用于展示与排查，融合只看排名
