@@ -84,6 +84,32 @@ class ClauseRecord:
         return " · ".join(parts)
 
 
+def _validate_row_types(row: dict, name: str, lineno: int) -> None:
+    """字段存在的下一道关：类型不对时给出文件与行号，而不是让后续代码抛裸异常。"""
+    location = f"{name} 第 {lineno} 行"
+    for field in ("clause_id", "doc_id"):
+        if not isinstance(row[field], str) or not row[field].strip():
+            raise ValueError(f"{location} {field} 必须是非空字符串")
+    for field in ("clause_no", "text"):
+        if not isinstance(row[field], str):
+            raise ValueError(f"{location} {field} 必须是字符串")
+    chapter_path = row["chapter_path"]
+    if not isinstance(chapter_path, list) or not all(
+        isinstance(item, str) for item in chapter_path
+    ):
+        raise ValueError(f"{location} chapter_path 必须是字符串数组")
+    for field in ("page_start", "page_end"):
+        value = row[field]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{location} {field} 必须是整数")
+        if value < 0:
+            raise ValueError(f"{location} {field} 不能为负数")
+    if row["page_start"] > row["page_end"]:
+        raise ValueError(
+            f"{location} page_start({row['page_start']}) 不能大于 page_end({row['page_end']})"
+        )
+
+
 def read_clause_rows(path: Path) -> list[dict]:
     """读一份条款 JSONL，带行号报错与结构校验。脚本与建索引用同一套，避免各写一份。"""
     if not path.exists():
@@ -101,8 +127,7 @@ def read_clause_rows(path: Path) -> list[dict]:
         missing = [field for field in REQUIRED_ROW_FIELDS if field not in row]
         if missing:
             raise ValueError(f"{path.name} 第 {lineno} 行缺少字段：{missing}")
-        if not isinstance(row["chapter_path"], list):
-            raise ValueError(f"{path.name} 第 {lineno} 行 chapter_path 必须是数组")
+        _validate_row_types(row, path.name, lineno)
         rows.append(row)
     return rows
 
@@ -113,19 +138,50 @@ def load_records(settings: Settings | None = None) -> list[ClauseRecord]:
     manifest_path = settings.processed_dir / "manifest.json"
     titles: dict[str, str] = {}
     short_names: dict[str, str] = {}
+    active_docs: set[str] | None = None
     if manifest_path.exists():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            for doc in manifest.get("documents", []):
-                titles[doc["doc_id"]] = doc.get("title", "")
-                short_names[doc["doc_id"]] = doc.get("short_name", "")
-        except (json.JSONDecodeError, KeyError, TypeError) as exc:
-            # 标题只影响展示，不应让检索整个不可用；但必须显式告警
+            if not isinstance(manifest, dict):
+                raise ValueError("manifest.json 顶层必须是对象")
+            documents = manifest.get("documents")
+            if not isinstance(documents, list):
+                raise ValueError("manifest.json 的 documents 必须是数组")
+            skipped = manifest.get("skipped", [])
+            if not isinstance(skipped, list):
+                raise ValueError("manifest.json 的 skipped 必须是数组")
+            active_docs = set()
+            for doc in documents:
+                if not isinstance(doc, dict):
+                    continue
+                doc_id = doc.get("doc_id")
+                if not isinstance(doc_id, str) or not doc_id:
+                    continue
+                title = doc.get("title")
+                short_name = doc.get("short_name")
+                titles[doc_id] = title if isinstance(title, str) else ""
+                short_names[doc_id] = short_name if isinstance(short_name, str) else ""
+                # 扫描件即便留下旧 JSONL 也不应被当作有效条款加载
+                if doc.get("scanned") is not True:
+                    active_docs.add(doc_id)
+            for item in skipped:
+                if isinstance(item, dict):
+                    doc_id = item.get("doc_id")
+                    if isinstance(doc_id, str):
+                        active_docs.discard(doc_id)
+        except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
+            # 标题和过滤只影响展示/陈旧产物，不应让检索整个不可用；但必须显式告警
             warnings.warn(f"manifest.json 解析失败，文档标题将留空：{exc}", stacklevel=2)
+            titles.clear()
+            short_names.clear()
+            active_docs = None
 
     records: list[ClauseRecord] = []
     seen: dict[str, str] = {}
     for path in sorted(settings.processed_dir.glob("DOC*.jsonl")):
+        # manifest 有效时以它为准，避免已跳过/扫描/移除文档的旧条款文件继续被索引
+        if active_docs is not None and path.stem not in active_docs:
+            continue
         for row in read_clause_rows(path):
             clause_id = row["clause_id"]
             if clause_id in seen:
