@@ -21,7 +21,7 @@ contract-qa = "contract_qa.cli:main"
 [dependency-groups]
 dev = [
   "langchain-text-splitters>=0.3,<2",
-  "pytest>=8,<9",
+  "pytest>=9,<10",
   "ruff>=0.8,<1",
 ]
 
