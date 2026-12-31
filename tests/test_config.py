@@ -7,46 +7,77 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from contract_qa.config import ConfigError, _parse_env_line, get_settings, load_env
-
-
-class ParseLineTest(unittest.TestCase):
-    def test_export_prefix(self):
-        self.assertEqual(_parse_env_line("export FOO=bar"), ("FOO", "bar"))
-
-    def test_inline_comment_stripped(self):
-        self.assertEqual(_parse_env_line("FOO=bar  # comment"), ("FOO", "bar"))
-
-    def test_hash_inside_value_kept(self):
-        self.assertEqual(_parse_env_line("FOO=#fff"), ("FOO", "#fff"))
-
-    def test_quoted_hash_kept(self):
-        self.assertEqual(_parse_env_line('FOO="a # b"'), ("FOO", "a # b"))
-
-    def test_blank_and_comment_skipped(self):
-        self.assertIsNone(_parse_env_line(""))
-        self.assertIsNone(_parse_env_line("   "))
-        self.assertIsNone(_parse_env_line("# comment"))
-
-    def test_bad_key_rejected(self):
-        with self.assertRaises(ConfigError):
-            _parse_env_line("BAD KEY=value")
-
-    def test_unclosed_quote_rejected(self):
-        with self.assertRaises(ConfigError):
-            _parse_env_line('FOO="abc')
+from contract_qa.config import ConfigError, get_settings, load_env
 
 
 class LoadEnvFileTest(unittest.TestCase):
-    def test_full_file(self):
+    def setUp(self):
+        self._managed = [
+            "DOTENV_TEST_A",
+            "DOTENV_TEST_B",
+            "DOTENV_TEST_C",
+            "DOTENV_TEST_MULTI",
+            "DOTENV_TEST_DUP",
+            "DOTENV_TEST_EXISTING",
+            "DOTENV_TEST_BAD_KEY",
+        ]
+        self._old = {key: os.environ.get(key) for key in self._managed}
+        for key in self._managed:
+            os.environ.pop(key, None)
+
+    def tearDown(self):
+        for key, value in self._old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def test_full_file_uses_dotenv_syntax(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp) / ".env"
             env.write_text(
-                "export A=1\nB=\"x y\"\nC=v  # note\nBAD LINE\n",
+                "export DOTENV_TEST_A=1\n"
+                'DOTENV_TEST_B="x y # not comment"\n'
+                "DOTENV_TEST_C=v  # note\n"
+                'DOTENV_TEST_MULTI="line1\\nline2"\n'
+                "BAD LINE\n",
                 encoding="utf-8",
             )
             values = load_env(env)
-        self.assertEqual(values, {"A": "1", "B": "x y", "C": "v"})
+        self.assertEqual(
+            values,
+            {
+                "DOTENV_TEST_A": "1",
+                "DOTENV_TEST_B": "x y # not comment",
+                "DOTENV_TEST_C": "v",
+                "DOTENV_TEST_MULTI": "line1\nline2",
+            },
+        )
+        self.assertEqual(os.environ["DOTENV_TEST_B"], "x y # not comment")
+
+    def test_duplicate_key_last_value_wins_in_file_and_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / ".env"
+            env.write_text("DOTENV_TEST_DUP=first\nDOTENV_TEST_DUP=second\n", encoding="utf-8")
+            values = load_env(env)
+        self.assertEqual(values, {"DOTENV_TEST_DUP": "second"})
+        self.assertEqual(os.environ["DOTENV_TEST_DUP"], "second")
+
+    def test_existing_environment_variable_is_not_overridden(self):
+        os.environ["DOTENV_TEST_EXISTING"] = "from-env"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / ".env"
+            env.write_text("DOTENV_TEST_EXISTING=from-file\n", encoding="utf-8")
+            values = load_env(env)
+        self.assertEqual(values["DOTENV_TEST_EXISTING"], "from-file")
+        self.assertEqual(os.environ["DOTENV_TEST_EXISTING"], "from-env")
+
+    def test_parsed_key_with_illegal_characters_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / ".env"
+            env.write_text("BAD.KEY=value\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_env(env)
 
     def test_missing_file_returns_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
