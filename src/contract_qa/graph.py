@@ -253,7 +253,9 @@ class QAGraph:
                 "timings": _timed(state, "route", started),
             }
         payload = _parse_json(result.content) or {}
-        route = payload.get("route", "contract_qa")
+        raw_route = payload.get("route", "contract_qa")
+        # 模型可能返回数组/对象，先做类型收敛，避免集合成员检查抛 TypeError
+        route = raw_route if isinstance(raw_route, str) else "contract_qa"
         if route not in {"contract_qa", "out_of_scope"}:
             route = "contract_qa"  # 判不出来就放行，宁可多查一次
         log.info("route", route=route, reason=payload.get("reason", ""))
