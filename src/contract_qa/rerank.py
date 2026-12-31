@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from contract_qa.config import Settings, get_settings
@@ -66,8 +67,13 @@ def rerank(
             continue
         if isinstance(score, bool) or not isinstance(score, (int, float)):
             continue
+        value = float(score)
+        # NaN 会让排序结果不稳定，±inf 会把权重/阈值计算污染成非有限值；
+        # 统一丢弃，由调用方按原融合顺序补在尾部。
+        if not math.isfinite(value):
+            continue
         seen.add(index)
-        ranking.append((candidates[index][0], float(score)))
+        ranking.append((candidates[index][0], value))
 
     if not ranking:
         raise ApiError("rerank 未返回任何有效结果")
