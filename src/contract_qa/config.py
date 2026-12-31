@@ -1,4 +1,4 @@
-"""配置加载：读取 .env，不引入额外依赖。"""
+"""配置加载：.env 语法交给 python-dotenv，这里只做键名校验与优先级控制。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+
+from dotenv import dotenv_values
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
@@ -17,54 +19,27 @@ class ConfigError(RuntimeError):
     """配置缺失或非法时抛出，提示要补哪个变量、错在哪一行。"""
 
 
-def _parse_env_line(raw: str) -> tuple[str, str] | None:
-    """解析一行 .env。支持 export 前缀、行外注释、单双引号。
-
-    引号内的 # 属于值的一部分；未加引号时，空白后的 # 起是注释。
-    """
-    line = raw.strip()
-    if not line or line.startswith("#"):
-        return None
-    if line.startswith("export "):
-        line = line[len("export "):].lstrip()
-    if "=" not in line:
-        return None
-    key, _, value = line.partition("=")
-    key = key.strip()
-    if not _ENV_KEY.match(key):
-        raise ConfigError(f".env 里存在非法变量名：{key!r}")
-    value = value.strip()
-    if value[:1] in {'"', "'"}:
-        quote = value[0]
-        end = value.find(quote, 1)
-        if end == -1:
-            raise ConfigError(f".env 变量 {key} 的引号未闭合")
-        return key, value[1:end]
-    # 未加引号：空白后的 # 起是注释；紧贴值的 # 视为值的一部分（如颜色值）
-    value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
-    return key, value
-
-
 def load_env(path: Path | None = None) -> dict[str, str]:
-    """把 .env 读进 os.environ（已存在的环境变量优先，不覆盖）。"""
-    env_path = path or ENV_FILE
-    values: dict[str, str] = {}
-    if not env_path.exists():
-        return values
-    try:
-        text = env_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ConfigError(f"无法读取 {env_path}：{exc}") from exc
+    """把 .env 读进 os.environ（已存在的环境变量优先，不覆盖）。
 
-    for lineno, raw in enumerate(text.splitlines(), start=1):
-        try:
-            parsed = _parse_env_line(raw)
-        except ConfigError as exc:
-            raise ConfigError(f"{env_path} 第 {lineno} 行：{exc}") from exc
-        if parsed is None:
+    引号、转义、多行值、export 前缀、注释和重复键都由 python-dotenv 处理；
+    这里只过滤解析失败的行产物并校验变量名。
+    """
+    env_path = path or ENV_FILE
+    if not env_path.exists():
+        return {}
+    try:
+        parsed = dotenv_values(env_path, encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"无法读取 {env_path}：{exc}") from exc
+    values: dict[str, str] = {}
+    for key, value in parsed.items():
+        if value is None:
             continue
-        key, value = parsed
+        if not _ENV_KEY.match(key):
+            raise ConfigError(f".env 里存在非法变量名：{key!r}")
         values[key] = value
+    for key, value in values.items():
         os.environ.setdefault(key, value)
     return values
 
