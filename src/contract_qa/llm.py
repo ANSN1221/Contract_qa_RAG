@@ -162,6 +162,35 @@ def _provider_list(settings: Settings) -> list[LLMProvider]:
     ]
 
 
+def _validate_chat_payload(data: dict) -> dict:
+    """200 响应也必须是可用的 chat completion 结构，否则按供应商故障切换。"""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ApiError("对话响应缺少 choices")
+    first = choices[0]
+    if not isinstance(first, dict) or not isinstance(first.get("message"), dict):
+        raise ApiError("对话响应 choices[0].message 结构异常")
+    return first["message"]
+
+
+def _usage_tokens(data: dict) -> tuple[int, int]:
+    """usage 缺失、非对象或字段不是数字时按 0 计，计费统计不应打断问答。"""
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return 0, 0
+    counts: list[int] = []
+    for key in ("prompt_tokens", "completion_tokens"):
+        raw = usage.get(key)
+        if isinstance(raw, bool):
+            counts.append(0)
+            continue
+        try:
+            counts.append(max(0, int(raw)))
+        except (TypeError, ValueError, OverflowError):
+            counts.append(0)
+    return counts[0], counts[1]
+
+
 def _post_chat(
     messages: list[dict],
     settings: Settings,
@@ -191,6 +220,7 @@ def _post_chat(
             data = post_json(
                 f"{provider.base_url}/chat/completions", payload, provider.api_key
             )
+            _validate_chat_payload(data)
             return data, provider.name
         except ApiError as exc:
             errors.append(f"{provider.name}: {exc}")
@@ -209,22 +239,18 @@ def chat(
         raise ApiError("缺少 LLM_API_KEY", retryable=False)
 
     data, provider = _post_chat(messages, settings, temperature=temperature, json_mode=json_mode)
-    choices = data.get("choices")
-    if not isinstance(choices, list) or not choices:
-        raise ApiError("对话响应缺少 choices")
-    first = choices[0] if isinstance(choices[0], dict) else {}
-    message = first.get("message") or {}
+    message = _validate_chat_payload(data)
     content = message.get("content")
     if content is None:
         # 某些模型在异常时返回 null；归一化为空串，交给上层 _parse_json 的重试机制处理
         content = ""
     elif not isinstance(content, str):
         content = str(content)
-    usage = data.get("usage") or {}
+    prompt_tokens, completion_tokens = _usage_tokens(data)
     return ChatResult(
         content=content,
-        prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
-        completion_tokens=int(usage.get("completion_tokens", 0) or 0),
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
         provider=provider,
     )
 
@@ -268,35 +294,44 @@ def chat_with_tools(
         raise ApiError("缺少 LLM_API_KEY", retryable=False)
 
     data, provider = _post_chat(messages, settings, temperature=temperature, tools=tools)
-    choices = data.get("choices")
-    if not isinstance(choices, list) or not choices:
-        raise ApiError("对话响应缺少 choices")
-    first = choices[0] if isinstance(choices[0], dict) else {}
-    message = first.get("message") or {}
+    message = _validate_chat_payload(data)
     content = message.get("content") or ""
     if not isinstance(content, str):
         content = str(content)
 
+    raw_calls = message.get("tool_calls")
+    if not isinstance(raw_calls, list):
+        raw_calls = []
     calls: list[ToolCall] = []
-    for raw in message.get("tool_calls") or []:
+    for raw in raw_calls:
         if not isinstance(raw, dict):
             continue
-        function = raw.get("function") or {}
+        function = raw.get("function")
+        if not isinstance(function, dict):
+            continue
         name = str(function.get("name") or "")
         if not name:
             continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, dict):
+            # 有的兼容实现直接回对象；转回 JSON 字符串，避免 str(dict) 产生单引号无法解析
+            arguments_text = json.dumps(arguments, ensure_ascii=False)
+        elif arguments is None:
+            arguments_text = "{}"
+        else:
+            arguments_text = str(arguments)
         calls.append(
             ToolCall(
                 id=str(raw.get("id") or ""),
                 name=name,
-                arguments=str(function.get("arguments") or "{}"),
+                arguments=arguments_text,
             )
         )
-    usage = data.get("usage") or {}
+    prompt_tokens, completion_tokens = _usage_tokens(data)
     return ToolChatResult(
         content=content,
         tool_calls=calls,
-        prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
-        completion_tokens=int(usage.get("completion_tokens", 0) or 0),
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
         provider=provider,
     )

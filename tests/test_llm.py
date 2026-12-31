@@ -63,6 +63,26 @@ class ChatResponseTest(unittest.TestCase):
         with self.assertRaises(ApiError):
             chat([{"role": "user", "content": "x"}], make_settings())
 
+    @mock.patch("contract_qa.llm.post_json")
+    def test_bad_usage_and_message_shape_do_not_crash(self, mpost):
+        mpost.return_value = {
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": "abc", "completion_tokens": None},
+        }
+        result = chat([{"role": "user", "content": "x"}], make_settings())
+        self.assertEqual((result.prompt_tokens, result.completion_tokens), (0, 0))
+
+        mpost.return_value = {
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": ["not", "a", "dict"],
+        }
+        result = chat([{"role": "user", "content": "x"}], make_settings())
+        self.assertEqual((result.prompt_tokens, result.completion_tokens), (0, 0))
+
+        mpost.return_value = {"choices": [{"message": "oops"}], "usage": {}}
+        with self.assertRaises(ApiError):
+            chat([{"role": "user", "content": "x"}], make_settings())
+
     def test_missing_api_key(self):
         s = make_settings()
         no_key = Settings(

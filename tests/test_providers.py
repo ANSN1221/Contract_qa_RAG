@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from unittest import mock
@@ -61,6 +62,54 @@ class FailoverTest(unittest.TestCase):
         self.assertIn("primary", message)
         self.assertIn("backup", message)
         self.assertFalse(ctx.exception.retryable)
+
+    def test_invalid_200_payload_falls_back(self):
+        primary = _provider("primary", "https://a.example/v1")
+        backup = _provider("backup", "https://b.example/v1")
+
+        def fake_post(url, payload, api_key):
+            if "a.example" in url:
+                return {"choices": []}  # 200 但结构不合法
+            return _ok_response("from-backup")
+
+        with mock.patch("contract_qa.llm.post_json", side_effect=fake_post):
+            result = chat([{"role": "user", "content": "hi"}], _settings([primary, backup]))
+        self.assertEqual(result.content, "from-backup")
+        self.assertEqual(result.provider, "backup")
+
+    def test_tool_call_malformed_fields_are_skipped(self):
+        primary = _provider("primary", "https://a.example/v1")
+        response = {
+            "choices": [
+                {
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            "bad",
+                            {"function": "not-a-dict"},
+                            {"id": "c1", "function": {"name": "", "arguments": "{}"}},
+                            {
+                                "id": "c2",
+                                "function": {
+                                    "name": "search_clauses",
+                                    "arguments": {"query": "总价"},
+                                },
+                            },
+                        ],
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": "bad", "completion_tokens": True},
+        }
+        with mock.patch("contract_qa.llm.post_json", return_value=response):
+            result = chat_with_tools(
+                [{"role": "user", "content": "hi"}], [{}], _settings([primary])
+            )
+        self.assertEqual(result.content, "")
+        self.assertEqual(len(result.tool_calls), 1)
+        self.assertEqual(result.tool_calls[0].name, "search_clauses")
+        self.assertEqual(json.loads(result.tool_calls[0].arguments), {"query": "总价"})
+        self.assertEqual((result.prompt_tokens, result.completion_tokens), (0, 0))
 
     def test_legacy_settings_without_providers(self):
         settings = _settings([])
