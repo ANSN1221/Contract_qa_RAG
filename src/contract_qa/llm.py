@@ -1,17 +1,23 @@
-"""OpenAI 兼容接口的最小客户端：向量化与对话。
+"""OpenAI 兼容接口客户端：向量化、重排与对话。
 
-只用标准库 urllib，避免为一个 POST 请求引入 SDK。所有失败都抛出带上下文的异常，
-不做静默重试到成功——重试次数显式可见，方便在评测里统计失败率。
+HTTP 传输交给 httpx，退避与重试状态机交给 tenacity；所有失败都抛出带上下文的
+ApiError，不做静默重试到成功，重试上限显式可见，方便在评测里统计失败率。
 """
 
 from __future__ import annotations
 
 import json
-import random
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
+
+import httpx
+from tenacity import (
+    Retrying,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_incrementing,
+    wait_random,
+)
 
 from contract_qa.config import LLMProvider, Settings, get_settings
 
@@ -32,36 +38,28 @@ class ApiError(RuntimeError):
 
 
 def _post(url: str, payload: dict, api_key: str) -> dict:
-    body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:400]
-        status = exc.code
-        retryable = status >= 500 or status in RETRYABLE_STATUS
-        raise ApiError(
-            f"HTTP {status} {url}: {detail}", retryable=retryable, status=status
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        response = httpx.post(
+            url,
+            json=payload,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=TIMEOUT_SECONDS,
+        )
+    except httpx.HTTPError as exc:
         # 超时、连接重置、DNS 失败都属于可重试的网络问题
-        reason = getattr(exc, "reason", exc)
-        raise ApiError(f"连接失败 {url}: {reason}") from exc
+        raise ApiError(f"连接失败 {url}: {exc}") from exc
+
+    if response.status_code >= 400:
+        detail = response.text[:400]
+        status = response.status_code
+        retryable = status >= 500 or status in RETRYABLE_STATUS
+        raise ApiError(f"HTTP {status} {url}: {detail}", retryable=retryable, status=status)
 
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = response.json()
+    except ValueError as exc:
         # 网关或代理偶尔返回 HTML 错误页，属于可重试的临时故障
-        preview = raw[:160].decode("utf-8", errors="replace")
+        preview = response.text[:160]
         raise ApiError(f"响应不是合法 JSON {url}: {preview}") from exc
     if not isinstance(data, dict):
         raise ApiError(f"响应结构异常 {url}: 顶层不是对象")
@@ -70,19 +68,17 @@ def _post(url: str, payload: dict, api_key: str) -> dict:
 
 def post_json(url: str, payload: dict, api_key: str) -> dict:
     """带重试的 JSON POST。向量化、对话、重排共用同一套错误处理与退避策略。"""
-    last: ApiError | None = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            return _post(url, payload, api_key)
-        except ApiError as exc:
-            last = exc
-            if not exc.retryable:
-                raise
-            if attempt < MAX_RETRIES:
-                # 固定退避 + 抖动，避免多客户端同时重试把服务再次打挂
-                time.sleep(RETRY_BACKOFF * attempt + random.uniform(0, 0.5))
-    assert last is not None  # 循环至少执行一次，last 必然有值
-    raise last
+    retrying = Retrying(
+        stop=stop_after_attempt(MAX_RETRIES),
+        wait=wait_incrementing(start=RETRY_BACKOFF, increment=RETRY_BACKOFF)
+        + wait_random(0, 0.5),
+        retry=retry_if_exception(
+            lambda exc: isinstance(exc, ApiError) and exc.retryable
+        ),
+        reraise=True,
+        sleep=time.sleep,
+    )
+    return retrying(_post, url, payload, api_key)
 
 
 def embed_texts(texts: list[str], settings: Settings | None = None) -> list[list[float]]:
