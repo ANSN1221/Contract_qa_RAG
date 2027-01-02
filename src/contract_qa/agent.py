@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 
 import structlog
@@ -21,6 +22,8 @@ from contract_qa.graph import (
     GENERATE_PROMPT,
     VERIFY_PROMPT,
     GraphResult,
+    _as_bool,
+    _as_str_list,
     _parse_json,
     map_citations,
 )
@@ -30,6 +33,17 @@ from contract_qa.retrieval import Hit, Retriever, get_retriever
 log = structlog.get_logger("contract_qa.agent")
 
 MAX_TOOL_ROUNDS = 6
+
+
+def _safe_int(value: object, default: int, minimum: int, maximum: int) -> int:
+    """工具参数容错：模型可能传字符串、小数或 null，非法值回退默认并夹到范围。"""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(number, maximum))
 
 TOOLS: list[dict] = [
     {
@@ -141,6 +155,9 @@ class ContractAgent:
         self._prompt_tokens = 0
         self._completion_tokens = 0
         self._timings: dict[str, float] = {}
+        # ask() 会反复读写 _seen/_tool_log/_timings 等实例状态；Streamlit 等
+        # 多线程场景共用 get_agent() 单例时必须串行，否则串会话/丢引用。
+        self._lock = threading.Lock()
 
     # ---------- 工具实现 ----------
 
@@ -148,8 +165,8 @@ class ContractAgent:
         query = str(args.get("query") or "").strip()
         if not query:
             return "缺少 query 参数"
-        top_k = int(args.get("top_k") or 8)
-        hits = self.retriever.search(query, top_k=max(1, min(top_k, 20)))
+        top_k = _safe_int(args.get("top_k"), 8, 1, 20)
+        hits = self.retriever.search(query, top_k=top_k)
         for hit in hits:
             self._seen[hit.clause_id] = hit
         rows = [
@@ -183,8 +200,8 @@ class ContractAgent:
         index = self._pos.get(clause_id)
         if index is None:
             return f"条款 {clause_id} 不存在"
-        before = max(0, min(int(args.get("before") or 1), 3))
-        after = max(0, min(int(args.get("after") or 1), 3))
+        before = _safe_int(args.get("before"), 1, 0, 3)
+        after = _safe_int(args.get("after"), 1, 0, 3)
         base = self.retriever.records[clause_id]
         chunks: list[str] = []
         for offset in range(-before, after + 1):
@@ -218,11 +235,18 @@ class ContractAgent:
     def ask(
         self, question: str, top_k: int = 8, history: list[dict] | None = None
     ) -> GraphResult:
+        with self._lock:
+            return self._ask(question, top_k, history)
+
+    def _ask(
+        self, question: str, top_k: int = 8, history: list[dict] | None = None
+    ) -> GraphResult:
         started = time.perf_counter()
         self._seen = {}
         self._tool_log = []
         self._prompt_tokens = 0
         self._completion_tokens = 0
+        self._timings = {}
 
         messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
         # 带上最近两轮：让「那履约保证金呢」这类追问能落到具体对象上
@@ -276,14 +300,15 @@ class ContractAgent:
                 args = _parse_json(call.arguments) or {}
                 if call.name == "answer":
                     self._tool_log.append({"tool": "answer", "args": args})
-                    cited = len(args.get("citations") or [])
-                    log.info("agent_finish", round=round_index, citations=cited)
+                    answerable = _as_bool(args.get("answerable"), False)
+                    citation_ids = _as_str_list(args.get("citations"))
+                    log.info("agent_finish", round=round_index, citations=len(citation_ids))
                     self._timings["agent"] = time.perf_counter() - started
                     return self._build_result(
                         question,
                         str(args.get("answer") or ""),
-                        bool(args.get("answerable", False)),
-                        [str(c) for c in (args.get("citations") or [])],
+                        answerable,
+                        citation_ids,
                         queries,
                         rounds,
                         error,
@@ -333,8 +358,8 @@ class ContractAgent:
         return self._build_result(
             question,
             str(payload.get("answer") or "生成结果格式异常。"),
-            bool(payload.get("answerable", False)),
-            [str(c) for c in (payload.get("citations") or [])],
+            _as_bool(payload.get("answerable"), False),
+            _as_str_list(payload.get("citations")),
             queries,
             rounds,
             error or "工具轮次用尽",
@@ -369,8 +394,10 @@ class ContractAgent:
             completion_tokens=self._completion_tokens,
             timings=dict(self._timings),
         )
-        problems = self._verify(answer, answerable, citation_ids, hits, violations)
+        problems, verify_error = self._verify(answer, answerable, citation_ids, hits, violations)
         result.verify_problems = problems
+        if verify_error:
+            result.node_errors = [verify_error]
         result.needs_review, result.review_reasons = self._review(result)
         return result
 
@@ -381,8 +408,12 @@ class ContractAgent:
         citation_ids: list[str],
         hits: list[Hit],
         violations: list[str],
-    ) -> list[str]:
-        """规则层 + 模型核对，与固定链路的 verify 同一套标准（不重试）。"""
+    ) -> tuple[list[str], str]:
+        """规则层 + 模型核对，与固定链路的 verify 同一套标准（不重试）。
+
+        返回 (problems, verify_error)；校验接口失败时错误文本放进 node_errors，
+        不阻断作答但必须留下痕迹。
+        """
         problems: list[str] = []
         if answerable and not citation_ids:
             problems.append("标记为可答，但没有任何引用")
@@ -393,7 +424,7 @@ class ContractAgent:
         if answerable and not answer.strip():
             problems.append("标记为可答，但答案为空")
         if problems or not answerable or not self.settings.verify_llm:
-            return problems
+            return problems, ""
 
         by_id = {hit.clause_id: hit for hit in hits}
         cited = "\n\n".join(
@@ -409,13 +440,12 @@ class ContractAgent:
             self._completion_tokens += result.completion_tokens
             payload = _parse_json(result.content)
         except ApiError as exc:
-            result_error = f"verify: {exc}"
-            self._timings[result_error] = 0.0
-            return []
-        if payload and not bool(payload.get("supported", True)):
-            items = [str(p) for p in payload.get("problems", []) if str(p).strip()]
+            log.warning("verify_api_error", error=str(exc))
+            return [], f"verify: {exc}"
+        if payload and not _as_bool(payload.get("supported", True), True):
+            items = _as_str_list(payload.get("problems"))
             problems.extend(items or ["模型判定答案未被引用条款支持"])
-        return problems
+        return problems, ""
 
     @staticmethod
     def _review(result: GraphResult) -> tuple[bool, list[str]]:

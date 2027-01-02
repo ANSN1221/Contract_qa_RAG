@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import json
+import math
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import TypedDict
@@ -214,6 +216,42 @@ def _parse_json(content: str) -> dict | None:
         return None
 
 
+def _as_bool(value: object, default: bool = False) -> bool:
+    """把模型/工具输出里的布尔字段收敛成 bool，畸形值回退默认值。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes", "是", "对", "真"}:
+            return True
+        if lowered in {"false", "0", "no", "否", "错", "假"}:
+            return False
+        return default
+    if isinstance(value, (int, float)):
+        # JSON 解析允许 NaN/Infinity；它们不是有效布尔信号，不能 bool(nan)=True
+        return bool(value) if math.isfinite(value) else default
+    return default
+
+
+def _as_str_list(value: object) -> list[str]:
+    """把引用/查询/问题列表收敛成非空字符串列表，避免字符串被逐字符遍历。"""
+    if value is None or isinstance(value, (dict, bool)):
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, (list, tuple)):
+        result: list[str] = []
+        for item in value:
+            if item is None or isinstance(item, (dict, list, tuple, bool)):
+                continue
+            text = str(item).strip()
+            if text:
+                result.append(text)
+        return result
+    return []
+
+
 def _timed(state: QAState, key: str, started: float) -> dict[str, float]:
     timings = dict(state.get("timings", {}))
     timings[key] = time.perf_counter() - started
@@ -229,6 +267,8 @@ class QAGraph:
         self.settings = settings or get_settings()
         self.retriever = retriever or get_retriever()
         self.app = self._build()
+        # Streamlit 多会话共享同一个 QAGraph，retriever.rerank_error 等可变状态需要串行化
+        self._ask_lock = threading.Lock()
 
     # ---------- 节点 ----------
 
@@ -291,7 +331,7 @@ class QAGraph:
                 "timings": _timed(state, "rewrite", started),
             }
         payload = _parse_json(result.content) or {}
-        queries = [q.strip() for q in payload.get("queries", []) if str(q).strip()]
+        queries = _as_str_list(payload.get("queries"))
         if not queries:
             queries = [state["question"]]  # 改写失败就退回原句，不阻断链路
         log.info("rewrite", queries=queries)
@@ -422,9 +462,9 @@ class QAGraph:
             }
 
         return {
-            "answer": str(payload.get("answer", "")).strip(),
-            "answerable": bool(payload.get("answerable", False)),
-            "citation_ids": [str(c) for c in payload.get("citations", [])],
+            "answer": str(payload.get("answer") or "").strip(),
+            "answerable": _as_bool(payload.get("answerable"), False),
+            "citation_ids": _as_str_list(payload.get("citations")),
             "attempts": attempts,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -443,8 +483,8 @@ class QAGraph:
         hits = self._hits_from_state(state)
         by_id = {hit.clause_id: hit for hit in hits}
         answer = state.get("answer", "").strip()
-        answerable = bool(state.get("answerable", False))
-        citation_ids = state.get("citation_ids", [])
+        answerable = _as_bool(state.get("answerable", False))
+        citation_ids = _as_str_list(state.get("citation_ids", []))
         rounds = int(state.get("verify_rounds", 0))
 
         problems: list[str] = []
@@ -479,11 +519,9 @@ class QAGraph:
                 payload = _parse_json(result.content)
                 if payload is None:
                     verify_error = f"校验输出不是合法 JSON：{result.content[:120]}"
-                elif not bool(payload.get("supported", True)):
-                    problems.extend(
-                        str(item) for item in payload.get("problems", []) if str(item).strip()
-                    )
-                    feedback = str(payload.get("fix_hint", "")).strip()
+                elif not _as_bool(payload.get("supported", True), True):
+                    problems.extend(_as_str_list(payload.get("problems")))
+                    feedback = str(payload.get("fix_hint") or "").strip()
                     if not problems:
                         problems.append("模型判定答案未被引用条款支持")
             except ApiError as exc:
@@ -559,6 +597,12 @@ class QAGraph:
     # ---------- 对外 ----------
 
     def ask(
+        self, question: str, top_k: int = 8, history: list[dict] | None = None
+    ) -> GraphResult:
+        with self._ask_lock:
+            return self._ask_locked(question, top_k, history)
+
+    def _ask_locked(
         self, question: str, top_k: int = 8, history: list[dict] | None = None
     ) -> GraphResult:
         state = self.app.invoke(
