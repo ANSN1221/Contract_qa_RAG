@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from contract_qa.config import Settings
-from contract_qa.llm import ApiError, chat, embed_texts, post_json
+from contract_qa.llm import ApiError, _post, chat, embed_texts, post_json
 
 
 def make_settings() -> Settings:
@@ -50,6 +50,48 @@ class RetryTest(unittest.TestCase):
         self.assertEqual(mpost.call_count, 3)
 
 
+class TransportTest(unittest.TestCase):
+    """_post 的 HTTP 分类与响应校验，用 httpx 的假响应，不联网。"""
+
+    def _response(self, status: int, **kwargs):
+        import httpx
+
+        request = httpx.Request("POST", "http://x")
+        return httpx.Response(status, request=request, **kwargs)
+
+    @mock.patch("contract_qa.llm.httpx.post")
+    def test_http_500_is_retryable_with_status(self, mpost):
+        mpost.return_value = self._response(500, text="boom")
+        with self.assertRaises(ApiError) as ctx:
+            _post("http://x", {}, "k")
+        self.assertTrue(ctx.exception.retryable)
+        self.assertEqual(ctx.exception.status, 500)
+
+    @mock.patch("contract_qa.llm.httpx.post")
+    def test_http_400_not_retryable(self, mpost):
+        mpost.return_value = self._response(400, text="bad request")
+        with self.assertRaises(ApiError) as ctx:
+            _post("http://x", {}, "k")
+        self.assertFalse(ctx.exception.retryable)
+        self.assertEqual(ctx.exception.status, 400)
+
+    @mock.patch("contract_qa.llm.httpx.post")
+    def test_non_json_200_is_retryable(self, mpost):
+        mpost.return_value = self._response(200, text="<html>gateway</html>")
+        with self.assertRaises(ApiError) as ctx:
+            _post("http://x", {}, "k")
+        self.assertTrue(ctx.exception.retryable)
+
+    @mock.patch("contract_qa.llm.httpx.post")
+    def test_transport_error_is_retryable(self, mpost):
+        import httpx
+
+        mpost.side_effect = httpx.ConnectError("dns failed")
+        with self.assertRaises(ApiError) as ctx:
+            _post("http://x", {}, "k")
+        self.assertTrue(ctx.exception.retryable)
+
+
 class ChatResponseTest(unittest.TestCase):
     @mock.patch("contract_qa.llm.post_json")
     def test_content_none_becomes_empty(self, mpost):
@@ -60,6 +102,26 @@ class ChatResponseTest(unittest.TestCase):
     @mock.patch("contract_qa.llm.post_json")
     def test_missing_choices_raises(self, mpost):
         mpost.return_value = {"usage": {}}
+        with self.assertRaises(ApiError):
+            chat([{"role": "user", "content": "x"}], make_settings())
+
+    @mock.patch("contract_qa.llm.post_json")
+    def test_bad_usage_and_message_shape_do_not_crash(self, mpost):
+        mpost.return_value = {
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": "abc", "completion_tokens": None},
+        }
+        result = chat([{"role": "user", "content": "x"}], make_settings())
+        self.assertEqual((result.prompt_tokens, result.completion_tokens), (0, 0))
+
+        mpost.return_value = {
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": ["not", "a", "dict"],
+        }
+        result = chat([{"role": "user", "content": "x"}], make_settings())
+        self.assertEqual((result.prompt_tokens, result.completion_tokens), (0, 0))
+
+        mpost.return_value = {"choices": [{"message": "oops"}], "usage": {}}
         with self.assertRaises(ApiError):
             chat([{"role": "user", "content": "x"}], make_settings())
 
