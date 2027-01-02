@@ -50,6 +50,12 @@ class CoercionTest(unittest.TestCase):
         self.assertFalse(_as_bool("maybe", False))
         self.assertTrue(_as_bool("maybe", True))
         self.assertFalse(_as_bool(None, False))
+        # 中文布尔与 NaN/Infinity：中文模型会回「是/否」，JSON 畸形值不能变成 True
+        self.assertTrue(_as_bool("是"))
+        self.assertFalse(_as_bool("否", True))
+        self.assertFalse(_as_bool(float("nan"), False))
+        self.assertTrue(_as_bool(float("nan"), True))
+        self.assertFalse(_as_bool(float("inf"), False))
 
     def test_as_str_list_never_iterates_characters_or_dicts(self):
         self.assertEqual(_as_str_list("DOC001-C0001"), ["DOC001-C0001"])

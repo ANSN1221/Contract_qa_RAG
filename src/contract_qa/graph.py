@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -221,13 +222,14 @@ def _as_bool(value: object, default: bool = False) -> bool:
         return value
     if isinstance(value, str):
         lowered = value.strip().lower()
-        if lowered in {"true", "1", "yes"}:
+        if lowered in {"true", "1", "yes", "是", "对", "真"}:
             return True
-        if lowered in {"false", "0", "no"}:
+        if lowered in {"false", "0", "no", "否", "错", "假"}:
             return False
         return default
     if isinstance(value, (int, float)):
-        return bool(value)
+        # JSON 解析允许 NaN/Infinity；它们不是有效布尔信号，不能 bool(nan)=True
+        return bool(value) if math.isfinite(value) else default
     return default
 
 
